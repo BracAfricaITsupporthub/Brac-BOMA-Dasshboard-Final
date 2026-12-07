@@ -247,6 +247,7 @@
         let uploadTargetContext = null;
         let pendingSyncs = 0;          // >0 while our own writes are still travelling to the sheet
         let pendingAttach = {};        // uploads not yet confirmed by the sheet
+        let pendingBoqChecks = [];
         let fileRegistry = [];         // safe lookup table for inline onclick handlers
         let pendingDesignAnalyses = {};
         let failedDesignAnalyses = {};
@@ -352,6 +353,7 @@
 
         let docsBOMA = [];
         let docsBRAC = [];
+        let activeUserEmail = '';
 
         let boqPhasesData = [
             { id: "P1-01", phase: "Phase 1: Pre-Construction & Mobilisation", item: "Review site drawings, BoQ, specifications & landlord rules", status: "Pending", confirmed: "Confirmed", comment: "Reviewing NCC permit guidelines", attachment: "", fileData: "" },
@@ -405,6 +407,7 @@
         }
 
         function norm(v) { return String(v == null ? '' : v).trim().toLowerCase(); }
+        function canEditBracConfirmations() { return /@brac\.net$/i.test(activeUserEmail); }
 
         function safeDate(v) {
             if (!v) return '';
@@ -460,7 +463,9 @@
                     return;
                 }
                 try {
+                    activeUserEmail = String(res.activeUserEmail || '').trim().toLowerCase();
                     applyCloudData(res.data);
+                    verifyPendingBoqChecks(res.data.boqPhases || []);
                     if (res.warning) {
                         console.error('BOMA folder sharing:', res.warning);
                         setSyncStatus('BOMA access setup failed', false);
@@ -504,12 +509,16 @@
         function applyCloudData(rows) {
             const newBOMA = [], newBRAC = [];
             (rows.docsBoma || []).forEach(row => {
-                const name = String(getVal(row, ['File Name', 'Name']) || 'Document');
+                const rawName = String(getVal(row, ['File Name', 'Name']) || '').trim();
                 const type = String(getVal(row, ['File Type', 'Format']) || 'File');
-                const url = String(getVal(row, ['File URL', 'File Data', 'URL']) || '');
+                const url = String(getVal(row, ['File URL', 'File Data', 'URL']) || '').trim();
+                if (!url) {
+                    console.warn('Ignoring document row without a file URL:', getVal(row, ['Record ID', 'ID']) || 'no record ID');
+                    return;
+                }
+                const name = rawName || 'Unnamed document';
                 const uploader = String(getVal(row, ['Uploaded By', 'Category', 'Uploader']) || 'User');
                 const ts = getVal(row, ['Timestamp', 'Date']);
-                if (!name && !url) return;
                 const item = {
                     id: String(getVal(row, ['Record ID', 'ID']) || (name + ts)),
                     name, type, format: type, date: safeDate(ts), size: type === 'URL Link' ? 'Web Link' : 'Cloud Stored',
@@ -599,6 +608,16 @@
 
         /* ---------- cloud write (form POST, no-cors) ---------- */
         function syncToGoogleSheets(payload) {
+            if (String(payload.workspace) === '2' && payload.refId) {
+                const expected = {};
+                if (payload.status !== undefined) expected.status = String(payload.status);
+                if (payload.confirmation !== undefined) expected.confirmation = String(payload.confirmation);
+                if (payload.notes !== undefined) expected.notes = String(payload.notes);
+                Object.keys(expected).forEach(field => {
+                    pendingBoqChecks = pendingBoqChecks.filter(check => check.refId !== String(payload.refId) || !Object.prototype.hasOwnProperty.call(check.expected, field));
+                    pendingBoqChecks.push({ refId: String(payload.refId), expected: { [field]: expected[field] } });
+                });
+            }
             pendingSyncs++;
             const body = new URLSearchParams();
             body.append('payload', JSON.stringify(payload));
@@ -617,6 +636,25 @@
                 console.error('Save request failed:', err);
                 setSyncStatus('Save failed', false);
                 showToast('Save failed - check connection');
+            });
+        }
+
+        function verifyPendingBoqChecks(rows) {
+            if (!pendingBoqChecks.length) return;
+            const checks = pendingBoqChecks.splice(0);
+            const fields = { status: ['Status'], confirmation: ['Confirmation'], notes: ['Notes'] };
+            checks.forEach(check => {
+                const row = rows.find(item => String(getVal(item, ['Ref ID', 'Ref']) || '') === check.refId);
+                const saved = !!row && Object.keys(check.expected).every(field =>
+                    String(getVal(row, fields[field]) || '').trim() === check.expected[field].trim());
+                if (saved) {
+                    setSyncStatus('Update verified', true);
+                    showToast('Update saved and verified');
+                } else {
+                    console.error('BoQ update was not confirmed by the server:', check.refId, check.expected);
+                    setSyncStatus('Update not verified', false);
+                    showToast('Update not confirmed. Check the Apps Script deployment and execution log.');
+                }
             });
         }
 
@@ -729,7 +767,7 @@
                 } else if (target.workspace === '2') {
                     const item = boqPhasesData.find(x => x.id === target.refId);
                     if (item) {
-                        payload.refId = item.id; payload.phaseName = item.item; payload.status = item.status; payload.confirmation = item.confirmed; payload.notes = item.comment;
+                        payload.refId = item.id; payload.phaseName = item.item; payload.status = item.status; payload.notes = item.comment;
                         const key = '2|' + item.id;
                         (pendingAttach[key] || (pendingAttach[key] = [])).push({ name: file.name, pendingId: 'tmp' + Date.now() + '-' + index, ts: Date.now() });
                         (item.attachments || (item.attachments = [])).push({ name: file.name, url: '', insight: '', pendingId: pendingAttach[key][pendingAttach[key].length - 1].pendingId });
@@ -922,13 +960,20 @@
         /* ---------- field updates (all workspaces now saved) ---------- */
         function saveBoq(index, field, val) {
             const it = boqPhasesData[index];
+            if (!it) return;
+            if (field === 'confirmed' && !canEditBracConfirmations()) {
+                showToast(activeUserEmail ? 'Only BRAC @brac.net users can change confirmations' : 'BRAC account identity is unavailable; update Apps Script and refresh.');
+                renderActiveWorkspace();
+                return;
+            }
             if (field === 'status') it.status = val;
             if (field === 'confirmed') it.confirmed = val;
             if (field === 'comment') it.comment = val;
-            syncToGoogleSheets({
-                workspace: "2", refId: it.id, phaseName: it.item,
-                status: it.status, confirmation: it.confirmed, notes: it.comment
-            });
+            const payload = { workspace: '2', refId: it.id, phaseName: it.item };
+            if (field === 'status') payload.status = it.status;
+            else if (field === 'confirmed') payload.confirmation = it.confirmed;
+            else if (field === 'comment') payload.notes = it.comment;
+            syncToGoogleSheets(payload);
         }
 
         function saveInternal(index, field, val) {
@@ -1586,26 +1631,26 @@
         }
 
         function renderWorkspace2(container) {
-            const grouped = {};
-            boqPhasesData.forEach((item, idx) => {
-                if (!grouped[item.phase]) grouped[item.phase] = [];
-                grouped[item.phase].push({ ...item, globalIdx: idx });
-            });
-
-            // Chronological order: items by start week inside each phase, phases by their earliest start week
             const startOf = i => (BOQ_TARGETS[i.id] ? BOQ_TARGETS[i.id].w[0] : 99);
             const endOf = i => (BOQ_TARGETS[i.id] ? BOQ_TARGETS[i.id].w[1] : 99);
-            const origOrder = Object.keys(grouped);
-            origOrder.forEach(k => grouped[k].sort((a, b) => startOf(a) - startOf(b) || endOf(a) - endOf(b)));
-            const phaseOrder = origOrder.slice().sort((a, b) =>
-                Math.min(...grouped[a].map(startOf)) - Math.min(...grouped[b].map(startOf)) || origOrder.indexOf(a) - origOrder.indexOf(b));
+            const itemsByWeek = {};
+            boqPhasesData.forEach((item, idx) => {
+                const week = startOf(item);
+                (itemsByWeek[week] || (itemsByWeek[week] = [])).push({ ...item, globalIdx: idx });
+            });
+            const weekOrder = Object.keys(itemsByWeek).map(Number).sort((a, b) => a - b);
+            weekOrder.forEach(week => itemsByWeek[week].sort((a, b) => endOf(a) - endOf(b) || a.id.localeCompare(b.id)));
 
             const dV = daysUntil(MILESTONES.first.ms), dF = daysUntil(MILESTONES.final.ms);
             const dayText = d => d > 0 ? d + ' days to go' : d === 0 ? 'Today' : Math.abs(d) + ' days past';
-            const workWeeksV = FIRST_DEADLINE_WEEK - 1;                 // W1-W12 minus the closed week
-            const workWeeksBoma = WEEK_COUNT - 1;
             const stats = { late: 0, start: 0, done: 0 };
             boqPhasesData.forEach(i => { const t = targetInfo(i); if (t && stats[t.state] !== undefined) stats[t.state]++; });
+            const canConfirm = canEditBracConfirmations();
+            const confirmationAccessNote = canConfirm
+                ? 'Confirmation editing enabled for your BRAC account.'
+                : activeUserEmail
+                    ? 'Client BRAC confirmations are restricted to @brac.net accounts.'
+                    : 'BRAC account identity is unavailable; deploy the updated Apps Script and refresh.';
 
             const pill = {
                 done:  'bg-emerald-100 text-emerald-700 border-emerald-200',
@@ -1614,34 +1659,29 @@
                 plan:  'bg-slate-100 text-slate-500 border-slate-200'
             };
 
-            const htmlPhases = phaseOrder.map(phaseName => {
-                const pMin = Math.min(...grouped[phaseName].map(startOf));
-                const pMax = Math.max(...grouped[phaseName].map(endOf));
-                const pSpan = pMin > WEEK_COUNT ? '' : 'W' + pMin + '-W' + pMax + ' • ' + fmtDay(weekStart(pMin)) + ' - ' + fmtDay(weekFriday(pMax));
+            const htmlWeeks = weekOrder.map(week => {
                 return `
-                <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden mb-6">
+                <section class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden mb-4">
                     <div class="bg-navy-800 text-white px-5 py-3 font-bold text-xs flex justify-between items-center">
-                        <span><i class="fa-solid fa-layer-group text-brand-200 mr-2"></i>${esc(phaseName)}</span>
-                        <span class="flex items-center gap-2">
-                            <span class="text-[10px] font-semibold text-brand-100">${esc(pSpan)}</span>
-                            <span class="text-[10px] bg-navy-900 px-2 py-0.5 rounded text-slate-300">${grouped[phaseName].length} BoQ items</span>
-                        </span>
+                        <span><i class="fa-solid fa-calendar-week text-brand-200 mr-2"></i>${week > WEEK_COUNT ? 'Unscheduled' : 'Week ' + week + ' · ' + esc(weekRange(week))}</span>
+                        <span class="text-[10px] bg-navy-900 px-2 py-0.5 rounded text-slate-300">${itemsByWeek[week].length} BoQ references</span>
                     </div>
                     <div class="overflow-x-auto">
-                        <table class="w-full text-left text-xs border-collapse min-w-[900px]">
+                        <table class="w-full text-left text-xs border-collapse min-w-[1020px]">
                             <thead>
                                 <tr class="bg-slate-50 border-b font-bold text-slate-600 uppercase text-[10px]">
                                     <th class="p-3 pl-5 w-16">Ref</th>
                                     <th class="p-3">BoQ Item / Description</th>
+                                    <th class="p-3 w-48">BoQ Scope</th>
                                     <th class="p-3 w-36">Target</th>
                                     <th class="p-3 w-36">Work Status</th>
-                                    <th class="p-3 w-40">Client BRAC</th>
+                                    <th class="p-3 w-40">Client BRAC Confirmation</th>
                                     <th class="p-3 w-56">Client Comments / Notes</th>
                                     <th class="p-3 pr-5 w-36">Doc / Attach</th>
                                 </tr>
                             </thead>
                             <tbody class="divide-y divide-slate-100">
-                                ${grouped[phaseName].map(i => {
+                                ${itemsByWeek[week].map(i => {
                                     const t = targetInfo(i);
                                     const targetCell = t ? `
                                         <div class="flex items-center gap-1 flex-wrap">
@@ -1654,6 +1694,7 @@
                                     <tr class="hover:bg-slate-50">
                                         <td class="p-3 pl-5 font-mono font-bold text-navy-800">${esc(i.id)}</td>
                                         <td class="p-3 font-medium text-slate-900">${esc(i.item)}</td>
+                                        <td class="p-3 text-[10px] text-slate-500">${esc(i.phase.replace(/^Phase \d+:\s*/, ''))}</td>
                                         <td class="p-3">${targetCell}</td>
                                         <td class="p-3">
                                             <select onchange="saveBoq(${i.globalIdx}, 'status', this.value)" class="bg-slate-100 border border-slate-300 rounded-lg px-2 py-1 text-xs font-semibold">
@@ -1661,7 +1702,7 @@
                                             </select>
                                         </td>
                                         <td class="p-3">
-                                            <select onchange="saveBoq(${i.globalIdx}, 'confirmed', this.value)" class="bg-slate-100 border border-slate-300 rounded-lg px-2 py-1 text-xs font-semibold">
+                                            <select onchange="saveBoq(${i.globalIdx}, 'confirmed', this.value)" ${canConfirm ? '' : 'disabled title="' + esc(confirmationAccessNote) + '"'} class="bg-slate-100 border border-slate-300 rounded-lg px-2 py-1 text-xs font-semibold ${canConfirm ? '' : 'opacity-60 cursor-not-allowed'}">
                                                 ${['Pending Confirmation', 'Confirmed'].map(o => `<option value="${o}" ${i.confirmed === o ? 'selected' : ''}>${o}</option>`).join('')}
                                             </select>
                                         </td>
@@ -1674,13 +1715,14 @@
                             </tbody>
                         </table>
                     </div>
-                </div>`;
+                </section>`;
             }).join('');
 
             container.innerHTML = `
                 <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm mb-6">
                     <h2 class="text-xl font-bold text-slate-900">2) BOMA Programme & BoQ Reference Details</h2>
-                    <p class="text-xs text-slate-500 mt-0.5">BOMA's Annex D programme is shown first. The editable BoQ rows below are a separate status, comment, and attachment cross-reference; they are not a complete copy of the programme.</p>
+                    <p class="text-xs text-slate-500 mt-0.5">The BoQ reference rows below are ordered by their planned start week, matching the BOMA programme above. BoQ items are contract-scope references, not one-to-one copies of Annex D tasks.</p>
+                    <p class="text-[10px] text-slate-500 mt-1"><i class="fa-solid fa-lock mr-1"></i>${esc(confirmationAccessNote)}</p>
                     <div class="flex flex-wrap gap-2 mt-3 text-[11px] font-semibold">
                         <span class="px-2.5 py-1 rounded-full bg-slate-100 text-navy-800 border border-slate-200"><i class="fa-solid fa-calendar-check mr-1"></i>14th February &bull; ${dayText(dV)}</span>
                         <span class="px-2.5 py-1 rounded-full bg-brand-100 text-brand-700 border border-brand-200"><i class="fa-solid fa-flag-checkered mr-1"></i>26th February &bull; ${dayText(dF)}</span>
@@ -1699,7 +1741,7 @@
                     ${buildGantt()}
                 </div>
 
-                <div>${htmlPhases}</div>`;
+                <div>${htmlWeeks}</div>`;
         }
 
         function renderWorkspace3(container) {
