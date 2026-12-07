@@ -248,6 +248,7 @@
         let pendingSyncs = 0;          // >0 while our own writes are still travelling to the sheet
         let pendingAttach = {};        // uploads not yet confirmed by the sheet
         let pendingTrackerChecks = [];
+        let pendingAttachmentRemovals = [];
         let fileRegistry = [];         // safe lookup table for inline onclick handlers
         let pendingDesignAnalyses = {};
         let failedDesignAnalyses = {};
@@ -509,6 +510,7 @@
                     applyCloudData(res.data);
                     verifyPendingTrackerChecks(res.data.boqPhases || []);
                     setSyncStatus('Live - shared', true);
+                    verifyPendingAttachmentRemovals(res.data);
                 }
                 catch (err) { console.error(err); setSyncStatus('Data error', false); }
             };
@@ -671,13 +673,23 @@
                 body: body.toString()
             }).then(() => {
                 // Opaque response: wait for the script to finish, then re-read twice to be sure
-                setTimeout(() => { pendingSyncs = Math.max(0, pendingSyncs - 1); fetchCloudData(); showToast('Update sent; waiting for server sync'); }, 3500);
+                setTimeout(() => {
+                    pendingSyncs = Math.max(0, pendingSyncs - 1);
+                    fetchCloudData();
+                    if (payload.action !== 'removeAttachment') showToast('Update sent; waiting for server sync');
+                }, 3500);
                 setTimeout(fetchCloudData, 10000);
             }).catch(err => {
                 pendingSyncs = Math.max(0, pendingSyncs - 1);
                 console.error('Save request failed:', err);
                 setSyncStatus('Save failed', false);
-                showToast('Save failed - check connection');
+                if (payload.action === 'removeAttachment') {
+                    restorePendingAttachmentRemoval(payload);
+                    fetchCloudData();
+                    showToast('File removal request failed - check connection');
+                } else {
+                    showToast('Save failed - check connection');
+                }
             });
         }
 
@@ -698,6 +710,56 @@
                     showToast('Update not confirmed. Check the Apps Script deployment and execution log.');
                 }
             });
+        }
+
+        function verifyPendingAttachmentRemovals(rows) {
+            if (!pendingAttachmentRemovals.length) return;
+            const lists = { '2': rows.boqPhases || [], '3': rows.internalDelib || [], '4': rows.procTranches || [] };
+            const configs = {
+                '2': { key: 'Ref ID', fallback: 'Ref' },
+                '3': { key: 'Ref Code', fallback: 'Ref' },
+                '4': { key: 'Tranche Title', fallback: 'Title' }
+            };
+            const now = Date.now();
+            pendingAttachmentRemovals = pendingAttachmentRemovals.filter(check => {
+                const config = configs[check.workspace];
+                const row = config && lists[check.workspace].find(item =>
+                    String(getVal(item, [config.key, config.fallback]) || '') === check.itemId);
+                const stillAttached = !!row && parseAttachmentRows(row).some(a => String(a.url || '') === check.fileUrl);
+                if (!stillAttached) {
+                    setSyncStatus('Delete verified', true);
+                    showToast('File removed');
+                    return false;
+                }
+                if (now - check.startedAt >= 20000) {
+                    console.error('Attachment removal was not confirmed by the server:', check.itemId, check.fileUrl);
+                    setSyncStatus('Delete not verified', false);
+                    showToast('File is still attached. Check the Apps Script deployment and execution log.');
+                    return false;
+                }
+                setSyncStatus('Verifying delete...', null);
+                return true;
+            });
+        }
+
+        function restorePendingAttachmentRemoval(payload) {
+            const checkIndex = pendingAttachmentRemovals.findIndex(check =>
+                check.workspace === String(payload.workspace) &&
+                check.itemId === String(payload.refId || payload.refCode || payload.trancheTitle || '') &&
+                check.fileUrl === String(payload.fileUrl || ''));
+            if (checkIndex < 0) return;
+            const check = pendingAttachmentRemovals.splice(checkIndex, 1)[0];
+            const item = check.workspace === '2' ? findWorkspace2Item(check.itemId)
+                : check.workspace === '3' ? internalDeliberations.find(x => String(x.id) === check.itemId)
+                : procurementTranches.find(x => String(x.id) === check.itemId);
+            if (!item) return;
+            const current = item.attachments || [];
+            if (!current.some(a => String(a.url || '') === check.fileUrl)) {
+                current.splice(Math.min(check.attachmentIndex, current.length), 0, check.removedAttachment);
+            }
+            item.attachments = current;
+            setLegacyAttachmentFields(item, check.workspace);
+            renderActiveWorkspace();
         }
 
         /* ---------- who is uploading (name + optional email, remembered on this device) ---------- */
@@ -1201,6 +1263,7 @@
                 : ws === '3' ? internalDeliberations.find(x => x.id === id)
                 : procurementTranches.find(x => String(x.id) === String(id));
             if (!item) return;
+            const itemId = String(item.id);
             if (ws === '2') {
                 payload.refId = item.id; payload.phaseName = item.item;
             } else if (ws === '3') {
@@ -1208,6 +1271,23 @@
             } else if (ws === '4') {
                 payload.trancheTitle = item.title;
             }
+            const attachments = item.attachments || [];
+            const remaining = attachments.filter(a => String(a.url || '') !== String(file.data));
+            if (remaining.length === attachments.length) {
+                showToast('This file is no longer attached. Refreshing the list.');
+                fetchCloudData();
+                return;
+            }
+            pendingAttachmentRemovals.push({
+                workspace: String(ws),
+                itemId: itemId,
+                fileUrl: String(file.data),
+                startedAt: Date.now(),
+                attachmentIndex: attachments.findIndex(a => String(a.url || '') === String(file.data)),
+                removedAttachment: Object.assign({}, attachments.find(a => String(a.url || '') === String(file.data)))
+            });
+            item.attachments = remaining;
+            setLegacyAttachmentFields(item, String(ws));
             renderActiveWorkspace();
             syncToGoogleSheets(payload);
         }
