@@ -393,7 +393,6 @@
 
         let docsBOMA = [];
         let docsBRAC = [];
-        let activeUserEmail = '';
 
         let boqPhasesData = [
             { id: "P1-01", phase: "Phase 1: Pre-Construction & Mobilisation", item: "Review site drawings, BoQ, specifications & landlord rules", status: "Pending", confirmed: "Confirmed", comment: "Reviewing NCC permit guidelines", attachment: "", fileData: "" },
@@ -453,8 +452,6 @@
         }
 
         function norm(v) { return String(v == null ? '' : v).trim().toLowerCase(); }
-        function canEditBracConfirmations() { return /@brac\.net$/i.test(activeUserEmail); }
-
         function safeDate(v) {
             if (!v) return '';
             const d = new Date(v);
@@ -509,13 +506,9 @@
                     return;
                 }
                 try {
-                    activeUserEmail = String(res.activeUserEmail || '').trim().toLowerCase();
                     applyCloudData(res.data);
                     verifyPendingTrackerChecks(res.data.boqPhases || []);
-                    if (res.warning) {
-                        console.error('BOMA folder sharing:', res.warning);
-                        setSyncStatus('BOMA access setup failed', false);
-                    } else setSyncStatus('Live - shared', true);
+                    setSyncStatus('Live - shared', true);
                 }
                 catch (err) { console.error(err); setSyncStatus('Data error', false); }
             };
@@ -851,7 +844,8 @@
         /* ---------- file viewing / deleting ---------- */
         function openRef(i) {
             const f = fileRegistry[i];
-            if (f) viewFile(f.name, f.type, f.data);
+            if (!f) return;
+            viewFile(f.name, f.type, f.data);
         }
 
         function viewFile(name, type, data) {
@@ -975,7 +969,9 @@
         }
 
         /* ---------- links ---------- */
-        function openLinkModal() { document.getElementById('link-modal').classList.remove('hidden'); }
+        function openLinkModal() {
+            document.getElementById('link-modal').classList.remove('hidden');
+        }
         function closeLinkModal() { document.getElementById('link-modal').classList.add('hidden'); }
 
         function saveDocLink(e) {
@@ -1009,17 +1005,10 @@
         /* ---------- field updates (all workspaces now saved) ---------- */
         function saveTrackerItem(it, field, val) {
             if (!it) return;
-            if (field === 'confirmed' && !canEditBracConfirmations()) {
-                showToast(activeUserEmail
-                    ? 'Only a BRAC representative can update Client BRAC confirmations'
-                    : 'Only a BRAC representative can update confirmations; account verification is currently unavailable.');
-                renderActiveWorkspace();
-                return;
-            }
             if (field === 'status') it.status = val;
             if (field === 'confirmed') it.confirmed = val;
             if (field === 'comment') it.comment = val;
-            const payload = { workspace: '2', refId: it.id, phaseName: it.item };
+            const payload = { workspace: '2', refId: it.id };
             if (field === 'status') payload.status = it.status;
             else if (field === 'confirmed') payload.confirmation = it.confirmed;
             else if (field === 'comment') payload.notes = it.comment;
@@ -1197,10 +1186,10 @@
                 </div>`;
             }).join('');
             const full = list.length >= MAX_FILES_PER_ITEM;
-            return `<div class="space-y-1">${entries}
-                <button onclick="${uploadCall}" ${full ? 'disabled' : ''} class="px-2 py-1 ${full ? 'bg-slate-100 text-slate-400' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'} rounded-lg text-[10px] font-semibold border">
-                    <i class="fa-solid fa-upload mr-1"></i>${full ? '10/10 files' : 'Add file (' + list.length + '/10)'}
-                </button></div>`;
+            const button = `<button onclick="${uploadCall}" ${full ? 'disabled' : ''} class="px-2 py-1 ${full ? 'bg-slate-100 text-slate-400' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'} rounded-lg text-[10px] font-semibold border">
+                <i class="fa-solid fa-upload mr-1"></i>${full ? '10/10 files' : 'Add file (' + list.length + '/10)'}
+            </button>`;
+            return `<div class="space-y-1">${entries}${button}</div>`;
         }
 
         function removeAttachedFile(index, ws, id) {
@@ -1610,7 +1599,7 @@
             container.innerHTML = `
                 <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm mb-6">
                     <h2 class="text-xl font-bold text-slate-900">1) BOMA-BRAC Documentation Approvals</h2>
-                    <p class="text-xs text-slate-500 mt-0.5">Central repository for statutory approvals (OSHA, NCC) and BRAC ToR instructional directives. Everything uploaded here is shared with all users.</p>
+                    <p class="text-xs text-slate-500 mt-0.5">Central repository for statutory approvals (OSHA, NCC) and BRAC ToR instructional directives. Uploaded Drive files can be opened by BRAC and BOMA accounts.</p>
                 </div>
                 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <div class="bg-white rounded-2xl border border-slate-200 p-6 space-y-4 shadow-sm">
@@ -1714,14 +1703,6 @@
             boqPhasesData.forEach(i => { const t = targetInfo(i); if (t && boqStats[t.state] !== undefined) boqStats[t.state]++; });
             const programmeStats = { late: 0, start: 0, done: 0 };
             annexWorkItems.forEach(i => { const t = scheduleTargetInfo(i); if (t && programmeStats[t.state] !== undefined) programmeStats[t.state]++; });
-            const canConfirm = canEditBracConfirmations();
-            const confirmationAccessNote = canConfirm
-                ? 'Confirmation editing enabled for your BRAC account.'
-                : 'Only a BRAC representative can update Client BRAC confirmations.';
-            const confirmationAccessDetail = !canConfirm && !activeUserEmail
-                ? 'Account verification is unavailable, so BRAC representatives are currently blocked too. The Apps Script deployment must return the signed-in email.'
-                : '';
-
             const pill = {
                 done:  'bg-emerald-100 text-emerald-700 border-emerald-200',
                 late:  'bg-rose-100 text-rose-700 border-rose-200',
@@ -1770,12 +1751,11 @@
                         </select>
                     </td>
                     <td class="p-3">
-                        <select onchange="${save}(${item.globalIdx}, 'confirmed', this.value)" ${canConfirm ? '' : 'disabled title="' + esc(confirmationAccessNote) + '"'} class="bg-slate-100 border border-slate-300 rounded-lg px-2 py-1 text-xs font-semibold ${canConfirm ? '' : 'opacity-60 cursor-not-allowed'}">
+                        <select onchange="${save}(${item.globalIdx}, 'confirmed', this.value)" class="bg-slate-100 border border-slate-300 rounded-lg px-2 py-1 text-xs font-semibold">
                             ${['Pending Confirmation', 'Confirmed'].map(o => `<option value="${o}" ${item.confirmed === o ? 'selected' : ''}>${o}</option>`).join('')}
                         </select>
-                        ${canConfirm ? '' : '<span class="block text-[9px] text-slate-500 mt-1">BRAC representative only</span>'}
                     </td>
-                    <td class="p-3"><input type="text" value="${esc(item.comment)}" onchange="${save}(${item.globalIdx}, 'comment', this.value)" class="w-full bg-slate-50 border rounded-lg px-2 py-1 text-xs"></td>
+                    <td class="p-3"><input type="text" maxlength="2000" value="${esc(item.comment)}" onchange="${save}(${item.globalIdx}, 'comment', this.value)" class="w-full bg-slate-50 border rounded-lg px-2 py-1 text-xs"></td>
                     <td class="p-3 pr-5">${attachmentListHtml(item.attachments, `triggerUploadFor('2','${item.id}')`, 'bg-brand-100 text-brand-600 border-brand-200', '2', item.id)}</td>
                 </tr>`;
             };
@@ -1815,7 +1795,7 @@
                                     <th class="p-3 w-48">Section / BoQ Scope</th>
                                     <th class="p-3 w-36">Target</th>
                                     <th class="p-3 w-36">Work Status</th>
-                                    <th class="p-3 w-40">Client BRAC Confirmation</th>
+                                    <th class="p-3 w-40">Client BRAC Confirmation<span class="block normal-case text-[8px] font-medium text-slate-500 mt-1">Only a BRAC representative should change this status.</span></th>
                                     <th class="p-3 w-56">Client Comments / Notes</th>
                                     <th class="p-3 pr-5 w-36">Doc / Attach</th>
                                 </tr>
@@ -1830,8 +1810,7 @@
             container.innerHTML = `
                 <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm mb-6">
                     <h2 class="text-xl font-bold text-slate-900">2) BOMA Work Programme & BoQ Tracker</h2>
-                    <p class="text-xs text-slate-500 mt-0.5">Every Annex D activity and approval, inspection, or payment milestone is individually trackable below alongside the BoQ references. Annex D and BoQ statuses are separate; new schedule rows start as Pending. Section progress is calculated from its items, and saved updates are shared with BOMA and BRAC.</p>
-                    <p class="text-[10px] text-slate-500 mt-1"><i class="fa-solid fa-lock mr-1"></i>${esc(confirmationAccessNote)}${confirmationAccessDetail ? ' ' + esc(confirmationAccessDetail) : ''}</p>
+                    <p class="text-xs text-slate-500 mt-0.5">Every Annex D activity and approval, inspection, or payment milestone is individually trackable alongside the BoQ references. Anyone with this dashboard link can update tracker fields. Uploaded files can be opened only by BRAC and BOMA accounts in Google Drive.</p>
                     <div class="flex flex-wrap gap-2 mt-3 text-[11px] font-semibold">
                         <span class="px-2.5 py-1 rounded-full bg-slate-100 text-navy-800 border border-slate-200"><i class="fa-solid fa-calendar-check mr-1"></i>14th February &bull; ${dayText(dV)}</span>
                         <span class="px-2.5 py-1 rounded-full bg-brand-100 text-brand-700 border border-brand-200"><i class="fa-solid fa-flag-checkered mr-1"></i>26th February &bull; ${dayText(dF)}</span>
