@@ -1178,7 +1178,7 @@
                         </div>
                         <div class="flex gap-2 shrink-0">
                             ${doc.insight
-                                ? `<button onclick="toggleInsight(${index})" class="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-[10px] font-semibold"><i class="fa-solid ${noteHidden ? 'fa-eye' : 'fa-xmark'} mr-1"></i>${noteHidden ? 'Show notes' : 'Close notes'}</button>`
+                                ? `<button onclick="toggleInsight(${index})" class="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-[10px] font-semibold"><i class="fa-solid ${noteHidden ? 'fa-eye' : 'fa-xmark'} mr-1"></i>${noteHidden ? 'Show analysis' : 'Close analysis'}</button>`
                                 : `<button onclick="analyzeDocument(${index})" ${isAnalyzing ? 'disabled' : ''} class="px-3 py-1.5 ${isAnalyzing ? 'bg-slate-300' : 'bg-brand-600 hover:bg-brand-700'} text-white rounded-lg text-[10px] font-semibold">${isAnalyzing ? 'Analyzing…' : 'Analyze design'}</button>`}
                             <button onclick="openRef(${index})" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[10px] font-semibold">Open drawing</button>
                         </div>
